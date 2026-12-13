@@ -43,7 +43,31 @@ output. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) builds the ker
 
 ## Results
 
-Scheduler measurements from `schedulertest` and `lbstest` are being re-run under QEMU and will be added here.
+Measured under QEMU on one CPU (`make qemu SCHEDULER=... CPUS=1`), three runs each, times in
+ticks. QEMU's speed depends on the host, so compare schedulers within this table only.
+
+`schedulertest`: 10 children, 5 sleeping (I/O-bound) and 5 busy-looping (CPU-bound); average per child.
+
+| Scheduler | Average run time | Average wait time (3 runs) |
+|---|---|---|
+| Round robin | 10-11 | 142, 143, 144 |
+| Lottery | 10-11 | 127, 152, 153 |
+| MLFQ | 10-11 | 133, 134, 134 |
+
+`lbstest`: two children doing the same CPU-bound work, with 1 and 9 tickets (`settickets` only
+matters under LBS). Wait time per child, three runs:
+
+| Scheduler | 9-ticket child | 1-ticket child |
+|---|---|---|
+| Round robin | 65-71 | 65-70 |
+| Lottery | 4-8 | 65-66 |
+| MLFQ | 72-74 | 37 |
+
+Round robin alternates the two children, so each waits about as long as the other runs. The lottery
+gives the 9-ticket child about 90% of the draws: it waits only 4-8 ticks and finishes first in every
+run, while the 1-ticket child waits for nearly all of its rival's run time. MLFQ ignores tickets; the
+child that was forked first reaches the lower queues first, which explains the uneven but stable
+split.
 
 ## How each feature works
 
