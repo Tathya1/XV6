@@ -65,9 +65,8 @@ matters under LBS). Wait time per child, three runs:
 
 Round robin alternates the two children, so each waits about as long as the other runs. The lottery
 gives the 9-ticket child about 90% of the draws: it waits only 4-8 ticks and finishes first in every
-run, while the 1-ticket child waits for nearly all of its rival's run time. MLFQ ignores tickets; the
-child that was forked first reaches the lower queues first, which explains the uneven but stable
-split.
+run, while the 1-ticket child waits for nearly all of its rival's run time. MLFQ ignores tickets; its
+split between the two equal children is uneven but the same in every run (not investigated further).
 
 ## How each feature works
 
