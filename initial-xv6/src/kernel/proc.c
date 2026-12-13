@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "syscall.h"
 
 struct cpu cpus[NCPU];
 
@@ -353,6 +354,7 @@ int fork(void)
   // new
   np->syscall_mask = p->syscall_mask;
   np->syscall_count = 0;
+  np->syscount_root = 0;
   // new
   // new3
   // np->tickets = p->tickets;
@@ -410,121 +412,25 @@ void exit(int status)
   if (p == initproc)
     panic("init exiting");
 
-  if (p->syscall_mask != 0)
+  // syscount: only the process that called getsyscount reports. Its count already includes every
+  // descendant that exited before it, because each exiting process adds its count to its parent's
+  // (below, under wait_lock).
+  if (p->syscall_mask != 0 && p->syscount_root)
   {
-    char *syscall_name = "unknown";
-    int syscall_num = -1;
-
-    // Find which syscall was counted
-    for (int i = 0; i < 31; i++) // We now have 24 syscalls including waitx and getsyscount
-    {
-      if (p->syscall_mask == (1 << i))
-      {
-        syscall_num = i;
-        break;
-      }
-    }
-
-    // Map syscall number to name
-    switch (syscall_num)
-    {
-    case 1:
-      syscall_name = "fork";
-      break;
-    case 2:
-      syscall_name = "exit";
-      break;
-    case 3:
-      syscall_name = "wait";
-      break;
-    case 4:
-      syscall_name = "pipe";
-      break;
-    case 5:
-      syscall_name = "read";
-      break;
-    case 6:
-      syscall_name = "kill";
-      break;
-    case 7:
-      syscall_name = "exec";
-      break;
-    case 8:
-      syscall_name = "fstat";
-      break;
-    case 9:
-      syscall_name = "chdir";
-      break;
-    case 10:
-      syscall_name = "dup";
-      break;
-    case 11:
-      syscall_name = "getpid";
-      break;
-    case 12:
-      syscall_name = "sbrk";
-      break;
-    case 13:
-      syscall_name = "sleep";
-      break;
-    case 14:
-      syscall_name = "uptime";
-      break;
-    case 15:
-      syscall_name = "open";
-      break;
-    case 16:
-      syscall_name = "write";
-      break;
-    case 17:
-      syscall_name = "mknod";
-      break;
-    case 18:
-      syscall_name = "unlink";
-      break;
-    case 19:
-      syscall_name = "link";
-      break;
-    case 20:
-      syscall_name = "mkdir";
-      break;
-    case 21:
-      syscall_name = "close";
-      break;
-    case 22:
-      syscall_name = "waitx";
-      break;
-    case 23:
-      syscall_name = "getsyscount";
-      break;
-    case 24:
-      syscall_name = "sigalarm";
-      break;
-    case 25:
-      syscall_name = "sigreturn";
-      break;
-    case 26:
-      syscall_name = "settickets";
-      break;
-    case 27:
-      syscall_name = "setpriority";
-      break;
-    default:
-      syscall_name = "unknown";
-      break;
-    }
-
-    struct proc *np;
-    int total_count = p->syscall_count;
-    for (np = proc; np < &proc[NPROC]; np++)
-    {
-      if (np->parent == p)
-      {
-        total_count += np->syscall_count;
-      }
-    }
-
-    printf("PID %d called %s %d times.\n", p->pid, syscall_name, total_count);
+    static const char *names[] = {
+        [SYS_fork] "fork", [SYS_exit] "exit", [SYS_wait] "wait", [SYS_pipe] "pipe",
+        [SYS_read] "read", [SYS_kill] "kill", [SYS_exec] "exec", [SYS_fstat] "fstat",
+        [SYS_chdir] "chdir", [SYS_dup] "dup", [SYS_getpid] "getpid", [SYS_sbrk] "sbrk",
+        [SYS_sleep] "sleep", [SYS_uptime] "uptime", [SYS_open] "open", [SYS_write] "write",
+        [SYS_mknod] "mknod", [SYS_unlink] "unlink", [SYS_link] "link", [SYS_mkdir] "mkdir",
+        [SYS_close] "close", [SYS_waitx] "waitx", [SYS_getsyscount] "getsyscount",
+        [SYS_sigalarm] "sigalarm", [SYS_sigreturn] "sigreturn", [SYS_settickets] "settickets",
+    };
+    const char *syscall_name = "unknown";
+    for (int i = 0; i < (int)NELEM(names); i++)
+      if (names[i] && p->syscall_mask == (1 << i))
+        syscall_name = names[i];
+    printf("PID %d called %s %d times.\n", p->pid, syscall_name, __atomic_load_n(&p->syscall_count, __ATOMIC_SEQ_CST));
   }
 
   // Close all open files.
@@ -544,6 +450,12 @@ void exit(int status)
   p->cwd = 0;
 
   acquire(&wait_lock);
+
+  // syscount: pass this process's count (its own calls plus those of its exited descendants) up to
+  // its parent. wait_lock keeps p->parent stable; the add is atomic because the parent may be
+  // counting its own system calls on another CPU at the same time.
+  if (p->syscall_mask != 0 && p->parent)
+    __atomic_fetch_add(&p->parent->syscall_count, p->syscall_count, __ATOMIC_SEQ_CST);
 
   // Give any children to init.
   reparent(p);

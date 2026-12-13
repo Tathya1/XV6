@@ -113,7 +113,8 @@ struct proc
   int pid;              // Process ID
   // new
   int syscall_mask;     // Syscall mask to count
-  int syscall_count;    // Syscall count
+  int syscall_count;    // Syscall count (own calls + exited descendants'); updated atomically
+  int syscount_root;    // 1 in the process that called getsyscount: it prints the total at exit
   int syscall_to_count; // Syscall to count
   // new
   // new1

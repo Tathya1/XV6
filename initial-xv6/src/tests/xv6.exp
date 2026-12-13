@@ -1,0 +1,36 @@
+#!/usr/bin/expect -f
+# Boots xv6 in QEMU, runs shell commands and checks their output; exits non-zero on the first
+# failure. Usage (from the source directory, after `make SCHEDULER=... kernel/kernel fs.img`):
+#
+#   expect tests/xv6.exp CPUS "command" "regex" timeout_seconds ["command" "regex" timeout] ...
+#
+# The regex must appear in the command's output before the next shell prompt.
+set cpus [lindex $argv 0]
+set checks [lrange $argv 1 end]
+log_user 1
+set timeout 60
+spawn qemu-system-riscv64 -machine virt -bios none -kernel kernel/kernel -m 128M -smp $cpus -nographic \
+    -global virtio-mmio.force-legacy=false -drive file=fs.img,if=none,format=raw,id=x0 \
+    -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
+expect {
+    "init: starting sh" {}
+    timeout { puts "\nFAIL: xv6 did not boot"; exit 1 }
+}
+expect "$ "
+foreach {cmd want secs} $checks {
+    set timeout $secs
+    send -- "$cmd\r"
+    expect {
+        -re $want {}
+        timeout { puts "\nFAIL: `$cmd` did not print /$want/ within $secs s"; exit 1 }
+        eof { puts "\nFAIL: QEMU exited during `$cmd`"; exit 1 }
+    }
+    expect {
+        "$ " {}
+        timeout { puts "\nFAIL: no prompt after `$cmd`"; exit 1 }
+    }
+    puts "\nPASS: $cmd"
+}
+send "\x01x"
+expect eof
+exit 0

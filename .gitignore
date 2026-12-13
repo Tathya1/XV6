@@ -1,0 +1,13 @@
+# xv6 build outputs (make regenerates all of these)
+*.o
+*.d
+*.asm
+*.sym
+initial-xv6/src/kernel/kernel
+initial-xv6/src/user/_*
+initial-xv6/src/user/initcode
+initial-xv6/src/user/initcode.out
+initial-xv6/src/user/usys.S
+initial-xv6/src/mkfs/mkfs
+initial-xv6/src/fs.img
+initial-xv6/src/.gdbinit

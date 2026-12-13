@@ -117,6 +117,7 @@ sys_getsyscount(void)
   struct proc *p = myproc();
   p->syscall_mask = mask;
   p->syscall_count = 0;
+  p->syscount_root = 1;
 
   // Decode the mask to find which syscall to count
   for (int i = 0; i < 32; i++)
