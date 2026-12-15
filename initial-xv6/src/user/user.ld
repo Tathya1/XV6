@@ -15,8 +15,17 @@ SECTIONS
     *(.srodata .srodata.*) /* do not need to distinguish this from .rodata */
     . = ALIGN(16);
     *(.rodata .rodata.*)
-    . = ALIGN(0x1000);
   }
+
+  /* Keep .eh_frame with the read-only sections. Left to the linker, newer binutils (2.40+) place it
+     after the page alignment below and merge text and data into one RWX segment, so exec() maps
+     the program text writable (usertests' textwrite then fails). */
+  .eh_frame : {
+    *(.eh_frame)
+    *(.eh_frame.*)
+  }
+
+  . = ALIGN(0x1000);
 
   .data : {
     . = ALIGN(16);

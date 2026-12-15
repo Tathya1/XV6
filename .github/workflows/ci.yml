@@ -1,0 +1,32 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        scheduler: [DEFAULT, LBS, MLFQ]
+    name: ${{ matrix.scheduler }}
+    defaults:
+      run:
+        working-directory: initial-xv6/src
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the RISC-V toolchain, QEMU and expect
+        run: sudo apt-get update && sudo apt-get install -y gcc-riscv64-linux-gnu qemu-system-misc expect
+      - name: Build
+        run: make SCHEDULER=${{ matrix.scheduler }} kernel/kernel fs.img
+      - name: sigalarm/sigreturn and syscount
+        run: |
+          expect tests/xv6.exp 3 \
+            "alarmtest" 'test3 passed' 300 \
+            "syscount 32768 syscounttest" 'syscounttest\r?\nPID [0-9]+ called open 10 times\.' 120 \
+            "syscount 32768 grep hello README" 'README\r?\nPID [0-9]+ called open 1 times\.' 60 \
+            "syscount 2 forktest" 'fork test OK\r?\nPID [0-9]+ called fork [0-9]+ times\.' 300
+      - name: Scheduler benchmark (1 CPU; prints average run and wait time)
+        run: expect tests/xv6.exp 1 "schedulertest" 'Average rtime [0-9]+,  wtime [0-9]+' 900
+      - name: xv6 usertests
+        if: matrix.scheduler == 'DEFAULT'
+        timeout-minutes: 40
+        run: expect tests/xv6.exp 3 "usertests -q" 'ALL TESTS PASSED' 2300

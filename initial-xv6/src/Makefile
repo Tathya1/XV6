@@ -142,6 +142,8 @@ UPROGS=\
 	$U/_zombie\
 	$U/_schedulertest\
 	$U/_syscount\
+	$U/_syscounttest\
+	$U/_lbstest\
 	$U/_alarmtest\
 	$U/_test_lbs\
 

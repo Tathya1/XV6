@@ -148,7 +148,7 @@ void syscall(void)
     // and store its return value in p->trapframe->a0
     if ((1 << num) == p->syscall_mask)
     {
-      p->syscall_count++;
+      __atomic_fetch_add(&p->syscall_count, 1, __ATOMIC_SEQ_CST);
     }
     p->trapframe->a0 = syscalls[num]();
   }

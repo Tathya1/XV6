@@ -1,200 +1,125 @@
-# syscount Implementation
+# xv6 (RISC-V): system calls, user-level alarms and two schedulers
+
+Extensions to MIT's [xv6-riscv](https://github.com/mit-pdos/xv6-riscv) teaching kernel, written for the
+Operating Systems and Networks course at IIIT Hyderabad. Everything runs under QEMU, and a CI job
+boots each kernel build and checks it ([tests](#tests)).
+
+| Feature | What it adds | Where |
+|---|---|---|
+| `getsyscount` + `syscount` | Counts how often a process and its descendants call one system call | `kernel/syscall.c`, `kernel/proc.c` (`exit`), `kernel/sysproc.c`, `user/syscount.c` |
+| `sigalarm` / `sigreturn` | Calls a user function every *n* ticks of CPU time, then resumes where the process was | `kernel/trap.c` (`usertrap`), `kernel/sysproc.c`, `user/alarmtest.c` |
+| Lottery scheduler (LBS) | Picks the next process by drawing a ticket; `settickets(n)` sets a process's share | `kernel/proc.c` (`scheduler`), `make SCHEDULER=LBS` |
+| MLFQ scheduler | Four priority queues (1, 4, 8, 16-tick slices), demotion on using a full slice, a boost to the top queue every 48 ticks | `kernel/proc.c`, `kernel/trap.c`, `make SCHEDULER=MLFQ` |
+| `waitx` | `wait` that also returns a child's run time and wait time, used to compare schedulers | `kernel/proc.c`, `user/schedulertest.c` |
+
+## Build and run
+
+```bash
+sudo apt-get install gcc-riscv64-linux-gnu qemu-system-misc   # Ubuntu/Debian
+cd initial-xv6/src
+make qemu                      # round robin (the xv6 default)
+make clean; make qemu SCHEDULER=LBS
+make clean; make qemu SCHEDULER=MLFQ CPUS=1
+```
+
+Inside xv6: `syscount 32768 grep hello README` (32768 = 1 << 15, the number of `open`),
+`alarmtest`, `schedulertest`, `lbstest`, `usertests -q`. Quit QEMU with Ctrl-a x.
+
+## Tests
+
+`tests/xv6.exp` boots a built kernel in QEMU, types commands into the xv6 shell and checks their
+output. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) builds the kernel three times
+(round robin, LBS, MLFQ) and runs on each:
+
+- `alarmtest`: the handler is called periodically, `sigreturn` restores every register, and the
+  handler is not re-entered while it runs;
+- `syscount 32768 syscounttest`: a process opens a file once, and each of its 3 children opens it
+  twice and has a grandchild that opens it once. Exactly one line must be printed, by the `syscount`
+  process, with the total of 10;
+- `syscount` over `grep` (1 `open`) and over `forktest` (`fork` count);
+- `schedulertest` on 1 CPU (prints average run and wait time);
+- with LBS, `lbstest` on 1 CPU: two equal CPU-bound children with 1 and 9 tickets; the 9-ticket child must finish first;
+- with round robin, the full xv6 `usertests` suite.
+
+## Results
+
+Measured under QEMU on one CPU (`make qemu SCHEDULER=... CPUS=1`), three runs each, times in
+ticks. QEMU's speed depends on the host, so compare schedulers within this table only.
+
+`schedulertest`: 10 children, 5 sleeping (I/O-bound) and 5 busy-looping (CPU-bound); average per child.
+
+| Scheduler | Average run time | Average wait time (3 runs) |
+|---|---|---|
+| Round robin | 10-11 | 142, 143, 144 |
+| Lottery | 10-11 | 127, 152, 153 |
+| MLFQ | 10-11 | 133, 134, 134 |
+
+`lbstest`: two children doing the same CPU-bound work, with 1 and 9 tickets (`settickets` only
+matters under LBS). Wait time per child, three runs:
+
+| Scheduler | 9-ticket child | 1-ticket child |
+|---|---|---|
+| Round robin | 65-71 | 65-70 |
+| Lottery | 4-8 | 65-66 |
+| MLFQ | 72-74 | 37 |
+
+Round robin alternates the two children, so each waits about as long as the other runs. The lottery
+gives the 9-ticket child about 90% of the draws: it waits only 4-8 ticks and finishes first in every
+run, while the 1-ticket child waits for nearly all of its rival's run time. MLFQ ignores tickets; its
+split between the two equal children is uneven but the same in every run (not investigated further).
+
+## How each feature works
+
+### syscount
+
+`getsyscount(mask)` records the system call to count (the set bit of `mask`) in the calling process
+and marks it as the one that reports. `syscall()` increments the process's counter when the
+dispatched call matches. Children inherit the mask with a zero count; when any process exits, it
+adds its count, which already includes its own exited descendants, to its parent's (atomically,
+under `wait_lock`, since the parent may be counting on another CPU). When the reporting process
+exits, it prints `PID <pid> called <name> <n> times.` once. `user/syscount.c` calls
+`getsyscount` and then `exec`s the command, so the count covers the command and everything it forks.
+
+### sigalarm and sigreturn
+
+`sigalarm(n, fn)` stores the interval and handler in the process. On each timer interrupt taken
+from user mode, `usertrap` charges a tick; after `n` ticks, if the handler is not already running,
+it saves a copy of the trapframe and sets the user program counter to `fn`. The handler ends with
+`sigreturn()`, which restores the saved trapframe (all registers, including `a0`) and allows the
+next alarm. `sigalarm(0, 0)` turns alarms off.
+
+### Lottery-based scheduling (LBS)
+
+Every process starts with 1 ticket, and a child inherits its parent's. On each scheduling decision
+the scheduler sums the tickets of the runnable processes, draws a number in that range and walks the
+runnable processes until the cumulative count passes it. If several runnable processes hold the
+same number of tickets as the winner, the one that arrived first runs, so equal-ticket processes are
+served first come, first served.
+
+Trade-offs: a process holding many tickets takes most of the CPU, and a 1-ticket process among
+heavy holders can wait a long time (no starvation guarantee, only a probabilistic share). The
+arrival-time tie-break makes equal-ticket processes behave like FCFS rather than sharing fairly.
 
-## Overview
-The `syscount` feature adds a new system call `getSysCount` and a corresponding user program `syscount`. This feature allows counting the number of times a specific system call is invoked by a process and its children.
+### MLFQ
 
-## Implementation Details
+New processes enter queue 0. The scheduler always runs a process from the lowest-numbered non-empty
+queue. Queues 0-2 have slices of 1, 4 and 8 ticks: a process that has used its queue's slice of CPU
+time moves down one queue, while one that blocks for I/O first stays where it is. Queue 3 (16 ticks)
+is served round robin. Every 48 ticks all processes go back to queue 0, so CPU-bound processes that
+sank to queue 3 are not starved.
 
-1. **New System Call: getSysCount**
-   - Added `sys_getsyscount` in `kernel/sysproc.c`.
-   - This function decodes the syscall number based on the provided mask.
+![MLFQ queue levels over time](https://github.com/user-attachments/assets/2c749d69-e2b9-4ba7-9fc8-4bd56741fa20)
 
-2. **Syscall Counting Mechanism**
-   - Modified `syscall` function in `kernel/syscall.c`.
-   - When a system call is invoked, it checks if it matches the mask and increments the count if so.
+## Fixes made while adding the tests
 
-3. **User Program: syscount**
-   - Implemented in `user/syscount.c`.
-   - Takes a mask and a command as arguments.
-   - Calls `getsyscount` to set up tracking, then executes the specified command.
+- `syscount` printed a line from every process that inherited the mask (7 lines for
+  `syscounttest`) and lost the counts of children that had already been reaped (the report said 1
+  instead of 10). Counts now flow up to the parent on exit and only the `syscount` process prints.
+- With newer binutils (2.40+), the user linker script let `.eh_frame` end up between the read-only
+  sections and the page-aligned data, so every user program had one RWX segment and `exec` mapped its
+  text writable; `usertests`' `textwrite` failed. `.eh_frame` is now placed with the read-only data.
+- Build outputs (object files, binaries, `fs.img`) are no longer tracked; `make` regenerates them.
 
-4. **Process Structure Modifications**
-   - Added necessary fields to `struct proc` in `kernel/proc.h` to store syscall tracking information.
+## License
 
-5. **Syscall Enumeration**
-   - Utilized existing syscall numbers from `kernel/syscall.h`.
-   - Added new syscall number for `getSysCount`.
-
-6. **Output Formatting**
-   - The count is printed when the tracked process exits.
-   - Format: `PID <caller pid> called <syscall name> <n> times.`
-
-### Entry added for `getsyscount ` in `user/usys.pl`:
-
-## How it Works
-- First the mask is converted into its syscall number to check for which syscall we want to find the syscount of and then the syscount is the total of syscount incremented in syscall.c and proc.c/exit function(adding the syscount of child process the parent process made)
-
-
-# sigalarm and sigreturn Implementation
-
-## Overview
-The `sigalarm` and `sigreturn` system calls provide a mechanism for periodic user-level interrupts in xv6. This feature allows processes to set up timed callbacks, useful for limiting CPU usage or performing periodic actions.
-
-## Implementation Details
-
-1. **New System Calls**
-   - Added `sys_sigalarm` and `sys_sigreturn` in `kernel/sysproc.c`.
-   - `sys_sigalarm` takes an interval and a function pointer as arguments.
-   - `sys_sigreturn` resets the process state to before the handler was called.
-
-2. **Process Structure Modifications**
-   - Added new fields to `struct proc` in `kernel/proc.h`:
-     - `alarm_interval`: stores the alarm interval.
-     - `alarm_handler`: stores the handler function pointer.
-     - `alarm_ticks`: counts ticks since last alarm.
-     - `alarm_in_progress`: flag to prevent re-entrancy.
-     - `alarm_saved_tf`: stores the saved trapframe.
-
-3. **Timer Interrupt Handling**
-   - Modified `usertrap` in `kernel/trap.c` to handle timer interrupts.
-   - When a timer interrupt occurs, it increments `alarm_ticks`.
-   - If `alarm_ticks` reaches `alarm_interval`, it triggers the alarm handler.
-
-4. **Alarm Handler Invocation**
-   - When an alarm is triggered, the current trapframe is saved.
-   - The process's program counter is set to the alarm handler function.
-   - The `alarm_in_progress` flag is set to prevent re-entrancy.
-
-5. **sigreturn Implementation**
-   - `sys_sigreturn` restores the saved trapframe.
-   - It resets `alarm_in_progress` and frees the saved trapframe memory.
-
-### Entry added for `sigalarm and sigreturn ` in `user/usys.pl`:
-
-## How It Works
-
-The `sigalarm` system call sets up a timed interrupt for a process. When a program calls `sigalarm(n, fn)`, it instructs the kernel to call the function `fn` after every `n` ticks of CPU time used by the process. The kernel tracks these ticks during timer interrupts. When the specified number of ticks is reached, the kernel saves the current process state, then jumps to the handler function `fn`. After `fn` completes its execution, it calls `sigreturn()`, which restores the saved process state, allowing the process to resume exactly where it left off. This cycle keeps on repeating.
-
-
-
-# Lottery Based Scheduling
-
-## Overview
-
-Lottery Based Scheduling (LBS) is a probabilistic scheduling algorithm implemented in xv6. It assigns tickets to processes and randomly selects a winning ticket to determine which process runs next. This approach provides a balance between fairness and prioritization.
-
-# Lottery Based Scheduling Example
-
-Consider three processes: P1, P2, and P3 with tickets 5, 10, and 15 respectively are in increasing order of arrival times.
-
-Total tickets = 5 + 10 + 15 = 30
-
-Ticket ranges:
-P1: 1-5
-P2: 6-15
-P3: 16-30
-
-Let's say the random number generator selects ticket 12:
-- P1's range (1-5) does not include 12, so P1 does not win the lottery
-- P2's range (6-15) includes 12, so P2 wins the lottery
-- Also because there is process with tickets equal to 10 that arrived before so the result wouldn't be overturned
-
-### changes made in
-
-- proc.c
-    - allocproc(initialization part done here)
-    - fork function
-    - scheduler function for implementing LBS
-    - in procinit function added functionality for rand function
-- proc.h
-  - added function prototypes for lottery based scheduling
-- sysproc.c 
-    -add settickets implementation
-- syscall.c and user.h 
-- Entry added for `settickets` in `user/usys.pl`
-
-### Note 
-- All processes are start with 1 ticket by default and we made a custom schedulertest to and set tickets to see our approach
-- the child will have the same number of tickets as that of parent
-- to run this `make clean ; make qemu SCHEDULER=LBS`
-
-# MLFQ Scheduling
-
-## Overview
-
-Multi-Level Feedback Queue (MLFQ) is a scheduling algorithm that uses multiple queues with different time slices. The process are by default on arrival in queue 0 and processes that use their time slices with the execption of IO processes are moved down the queues and to prevent starvation we have a priority boost every 48 ticks that brings all the proccess to queue 0. 
-
-### changes made in
-
-- proc.c
-    - allocproc(initialization part done here)
-    - updatetime function (where queuelevel is changed and timeslice in decreased)
-    - scheduler function (where the above implementation is done)
-
-- proc.h
-  - added function prototypes for MLFQ
-
-- proc.c
-    - the core logic for implementing MLFQ is present here
-    - the logic for priority boost is also implemented here
-
-- in trap.c (taken care of IO interupt in usertrap in case of MLFQ)
-
-### Note 
-- to run this `make clean ; make qemu SCHEDULER=MLFQ`
-
-
-
-# Comparison Between Different Schedulers for CPUS=1
-
-
-| Metric   | LBS  | MLFQ | RR  |
-|----------|------|------|-----|
-| `rtime`  | 22   | 22  | 22  |
-| `wtime`  | 194  | 173  | 185 |
-
-
-# Implication of adding arrival time LBS policy
-
-
-- we are giving higher priority to the process with earlier arrival time in case of winner of lottery with same tickets. So in case to multiple processes have same tickets process which arrived first is executed first even when any of these process from the multiple processes with same tickets are selected. so we will need arrival time to ensure fairness and preventing starvation of older proccesses.
-
-# pitfalls in LBS policy
-
-1. Starvation Risk:
-
-The proccesses with higher tickets have higher probability of getting selected so the processes with low tickets can starve due to the continued picking of processes with higher number of tickets.
-This could result in a process with lower tickets being starved of CPU time as they keep waiting for their lottery to be drawn.
-
-2. Ticket Allocation and Fairness:
-
-Lottery scheduling ensures that processes higher tickets have higher probability of getting selected. If a process sets has very high number of tickets, it might take most of CPU time, reducing the fairness of the system as other processes don't get CPU time. So its has a low fairness index.
-
-
-# Processes having same tickets:
-
-- In case of multiple processes having same tickets, the process with earlier arrival time is selected. This is just like FCFS policy.
-
-Consider three processes: P1, P2, and P3 with arrival times 5, 10, and 15 respectively.
-
- we will be executing first p1 then p2 and then p3 as we are seeing early  arrival time 
- and this is same as FCFS scheduling policy 
-
-
-# MLFQ Analysis
-
-
-
-![mlfq](https://github.com/user-attachments/assets/2c749d69-e2b9-4ba7-9fc8-4bd56741fa20)
-
-
-  
-
-
-
-
-
-
-
-
-
+xv6 is MIT-licensed by Frans Kaashoek, Robert Morris and Russ Cox ([LICENSE](initial-xv6/src/LICENSE)).
